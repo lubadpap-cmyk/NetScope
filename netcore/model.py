@@ -202,18 +202,24 @@ def safe_cell(value):
     return value
 
 
-def export_csv(file, items):
+def export_csv(file, items, lang="ru"):
+    from .messages import translated
+
+    def tr(value):
+        return translated(value, lang)
+
     writer = csv.writer(file, delimiter=";", quoting=csv.QUOTE_ALL)
-    writer.writerow(["Источник", "Первое наблюдение", "Последнее наблюдение", "Процесс", "PID",
+    writer.writerow(map(tr, ["Источник", "Первое наблюдение", "Последнее наблюдение", "Процесс", "PID",
                      "Путь", "Протокол", "Локальный IP", "Локальный порт", "Удалённый IP",
                      "Удалённый порт", "Тип адреса", "Состояние", "Отметка", "Номер события",
-                     "Домен по DNS (возможно)", "Родитель", "Владелец по предыдущему снимку"])
+                     "Домен по DNS (возможно)", "Родитель", "Владелец по предыдущему снимку"]))
     for item in items:
         c = item.c
         writer.writerow(map(safe_cell, [
-            "Windows 5156, исходящее" if c.state == "ALLOWED" else "Таблица TCP",
-            local_time(item.first, True), local_time(c.timestamp, True), c.name, c.pid, c.path,
-            c.protocol, c.local, c.lport, c.remote, c.rport, scope(c.remote), item.status,
-            item.reason, c.event_id or "", ", ".join(item.domains), c.parent,
-            "Да" if item.remembered else "Нет",
+            tr("Windows 5156, исходящее" if c.state == "ALLOWED" else "Таблица TCP"),
+            local_time(item.first, True), local_time(c.timestamp, True),
+            tr(c.name) if not c.path and c.name == "Неизвестно" else c.name, c.pid, c.path,
+            c.protocol, c.local, c.lport, c.remote, c.rport, tr(scope(c.remote)), item.status,
+            tr(item.reason), c.event_id or "", ", ".join(item.domains), c.parent,
+            tr("Да" if item.remembered else "Нет"),
         ]))
