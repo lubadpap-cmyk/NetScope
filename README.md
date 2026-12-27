@@ -1,5 +1,13 @@
 # NetScope 3.3
-
+NetScope 3.3 — Обновление интерфейса
+- 🎨 Полностью переработан дизайн приложения.
+- 🌙 Добавлены светлая, тёмная и системная темы.
+- 📊 Обновлён график сетевой активности.
+- 🛡️ Улучшена проверка компьютера и отображение угроз.
+- 🔴 Добавлена цветовая индикация уровней риска.
+- 📋 Добавлены журнал событий и фильтры отчётов.
+- ⚡ Улучшена навигация по приложению.
+Обновление делает мониторинг сети и поиск подозрительной активности удобнее и понятнее.
 Локальный монитор сетевых соединений для Windows с интерфейсом на русском и английском языках. Показывает, какой процесс использует TCP-соединение, где находится исполняемый файл и с каким IP-адресом установлена связь.
 
 **English quick start** — Install Python 3.11 or later with Tk on Windows. Keep `netcore` next to `NetScope.pyw` and run `py -3 NetScope.pyw`. Open **Настройки → English** to switch languages. The overview shows connection counts, a live chart and the most active applications. Use **Settings** to select a light, dark or system theme, change refresh timing, test Windows notifications and customize minimize behavior. Click the tray icon to return. Closing the window exits the app.
