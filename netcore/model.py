@@ -48,6 +48,7 @@ def scope(ip: str) -> str:
     return "Публичный" if addr.is_global else "Локальный / служебный"
 
 
+@lru_cache(maxsize=4096)
 def flags(name: str, path: str) -> str:
     reasons = []
     if BIDI.search(path + name):
@@ -60,6 +61,19 @@ def flags(name: str, path: str) -> str:
     if name.casefold() in INTERPRETERS:
         reasons.append("сетевое подключение системной утилиты или интерпретатора")
     return " · ".join(reasons)
+
+
+SERVICE_TITLES = {
+    "wpnservice": ("Уведомления Windows", "Windows notifications"),
+    "wlidsvc": ("Вход в аккаунт Microsoft", "Microsoft account sign-in"),
+    "wuauserv": ("Центр обновления Windows", "Windows Update"),
+    "bits": ("Фоновая передача данных", "Background transfer"),
+    "dosvc": ("Оптимизация доставки", "Delivery Optimization"),
+    "dnscache": ("DNS-клиент", "DNS Client"),
+    "dhcp": ("DHCP-клиент", "DHCP Client"),
+    "w32time": ("Служба времени Windows", "Windows Time"),
+    "usosvc": ("Оркестратор обновлений", "Update Orchestrator"),
+}
 
 
 @dataclass(slots=True)
@@ -77,6 +91,26 @@ class Connection:
     timestamp: float = field(default_factory=time.time)
     event_id: int = 0
     parent: str = ""
+    services: tuple[tuple[str, str], ...] = ()
+
+    def service_list(self):
+        return ", ".join(f"{display} ({key})" if display != key else key
+                         for key, display in self.services)
+
+    def label(self, lang):
+        if not self.services:
+            return self.name
+        if len(self.services) == 1:
+            key, display = self.services[0]
+            title = SERVICE_TITLES.get(key.casefold(), (display, display))[int(lang == "en")]
+        else:
+            title = ("Services" if lang == "en" else "Службы") + f" ({len(self.services)})"
+        return f"{title} · {self.name}"
+
+    def display_group(self):
+        if self.name.casefold() == "svchost.exe":
+            return (self.app(), self.pid, self.started, self.services)
+        return self.app()
 
     def endpoints(self):
         return (self.protocol, self.local, self.lport, self.remote, self.rport)
@@ -100,6 +134,8 @@ class Observation:
     remembered: bool = False
     domains: tuple[str, ...] = ()
     file_flag: str = ""
+    risk: str = "unknown"
+    sampled: bool = False
 
     def __post_init__(self):
         c = self.c
@@ -120,6 +156,8 @@ class Observation:
         return (not marked or self.reason) and (not public or scope(self.c.remote) == "Публичный") and (
             not query or query in self.search or query in self.status.casefold()
             or query in self.c.parent.casefold() or query in self.file_flag.casefold()
+            or bool(self.c.services) and any(query in text.casefold() for text in (
+                self.c.service_list(), self.c.label("ru"), self.c.label("en")))
             or any(query in name.casefold() for name in self.domains))
 
 
@@ -151,7 +189,7 @@ class Session:
                 old = by_pair.get(c.endpoints())
                 if old and old.c.pid:
                     c = replace(c, name=old.c.name, path=old.c.path, pid=old.c.pid,
-                                started=old.c.started, parent=old.c.parent)
+                                started=old.c.started, parent=old.c.parent, services=old.c.services)
                     remembered = True
             key = c.identity()
             if key in current:
@@ -212,7 +250,7 @@ def export_csv(file, items, lang="ru"):
     writer.writerow(map(tr, ["Источник", "Первое наблюдение", "Последнее наблюдение", "Процесс", "PID",
                      "Путь", "Протокол", "Локальный IP", "Локальный порт", "Удалённый IP",
                      "Удалённый порт", "Тип адреса", "Состояние", "Отметка", "Номер события",
-                     "Домен по DNS (возможно)", "Родитель", "Владелец по предыдущему снимку"]))
+                     "Домен по DNS (возможно)", "Родитель", "Владелец по предыдущему снимку", "Службы процесса"]))
     for item in items:
         c = item.c
         writer.writerow(map(safe_cell, [
@@ -221,5 +259,5 @@ def export_csv(file, items, lang="ru"):
             tr(c.name) if not c.path and c.name == "Неизвестно" else c.name, c.pid, c.path,
             c.protocol, c.local, c.lport, c.remote, c.rport, tr(scope(c.remote)), item.status,
             tr(item.reason), c.event_id or "", ", ".join(item.domains), c.parent,
-            tr("Да" if item.remembered else "Нет"),
+            tr("Да" if item.remembered else "Нет"), c.service_list(),
         ]))

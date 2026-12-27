@@ -1,7 +1,9 @@
-"""NetScope 3.0 — Windows network connection monitor."""
+"""NetScope 3.3 — Windows network connection monitor."""
 import sys
 sys.dont_write_bytecode = True
 
+from netcore import theme as ui
+from collections import deque
 import ctypes
 import os
 import queue
@@ -16,9 +18,14 @@ from netcore import domains, file_info, outbound_audit, preferences, system_info
 from netcore.tray import Tray
 from netcore.model import (Observation, Session, STATES, compact, endpoint, export_csv,
                            local_time, scope, visible)
-from netcore.views import Layout, AMBER, HINTS, EN_HINTS, MINT, MUTED
+from netcore.views import Layout, HINTS, EN_HINTS
 
-LIVE, HISTORY, AUDIT, REVIEW, STARTUP, HOME, SETTINGS = range(7)
+from netcore.guard import Guard
+from netcore import services, scheduled, check_view, windows_ui
+from netcore.risk import ORDER
+from netcore.threats import level_name
+
+LIVE, HISTORY, AUDIT, REVIEW, STARTUP, HOME, SETTINGS, THREATS = range(8)
 
 
 def folder_available(path):
@@ -31,6 +38,7 @@ def folder_available(path):
 
 def snapshot():
     records, warning = tcp_monitor.capture()
+    services.attach(records)
     try:
         parents = system_info.parents(records)
     except OSError:
@@ -40,15 +48,16 @@ def snapshot():
     return records, warning
 
 
-class Monitor(Layout):
+class Monitor(Layout, Guard):
     def __init__(self, root):
         self.root = root
-        root.configure(bg="#0e1623")
+        root.configure(bg=ui.PAPER)
         self.scale = max(1, root.winfo_fpixels("1i") / 96)
         w, h = root.winfo_screenwidth(), root.winfo_screenheight()
         root.geometry(f"{min(self.p(1430),w-40)}x{min(self.p(845),h-95)}")
         root.minsize(min(self.p(1050),w-40), min(self.p(640),h-95))
         self.session = Session()
+        self.init_watch()
         self.results = queue.SimpleQueue()
         self.audit, self.startup, self.dns = [], [], {}
         self.ptr = {}
@@ -58,9 +67,20 @@ class Monitor(Layout):
         self.last = self.due = self.dns_due = self.last_sample = 0
         self.warning = self.audit_warning = self.dns_warning = self.startup_warning = ""
         self.query = tk.StringVar()
+        self.full_startup = tk.BooleanVar(value=False)
+        self.tasks_only, self.hidden_only, self.disabled_only, self.risky_only = (tk.BooleanVar() for _ in range(4))
+        self.startup_view = {}
         self.public, self.marked, self.closed = (tk.BooleanVar() for _ in range(3))
         self.grouped = tk.BooleanVar(value=True)
         prefs = preferences.load()
+        self.theme = prefs["theme"]
+        ui.apply(self.theme)
+        self.theme_due = time.monotonic()+5
+        self.period = 60
+        self.activity = deque(maxlen=36010)
+        self.events = deque(maxlen=200)
+        self.last_report = None
+        self.events.append((time.time(), "start", ""))
         self.lang = prefs["language"]
         self.interval = prefs["interval"]
         self.alerts = tk.BooleanVar(value=prefs["notifications"])
@@ -80,7 +100,7 @@ class Monitor(Layout):
             raise
         self.query.trace_add("write", lambda *_: self.render())
         root.bind("<Control-f>", lambda e: self.focus_search())
-        root.bind("<Escape>", lambda e: self.query.set(""))
+        root.bind("<Escape>", lambda e: (self.threats.find if self.mode == THREATS else self.query).set(""))
         root.bind("<F5>", lambda e: self.refresh())
         root.bind("<Control-s>", lambda e: self.export())
         root.bind("<Unmap>", self.on_unmap)
@@ -88,7 +108,16 @@ class Monitor(Layout):
         root.protocol("WM_DELETE_WINDOW", self.quit)
         self.sync_tray()
         self.switch(HOME)
+        self.drop = None
+        root.after_idle(self.accept_files)
         self.poll()
+
+    def accept_files(self):
+        try:
+            self.drop = windows_ui.DropTarget(self.root)
+        except (OSError,AttributeError):
+            self.drop = None
+        self.status()
 
     def on_configure(self, event):
         if event.widget == self.root and not self.hidden:
@@ -120,6 +149,9 @@ class Monitor(Layout):
     def quit(self):
         self.closing = True
         self.tray.close()
+        # Cancel pending poll and file-card callbacks before destroying their widgets.
+        for timer in self.root.tk.splitlist(self.root.tk.call("after", "info")):
+            self.root.tk.call("after", "cancel", timer)
         self.root.destroy()
 
     def sync_tray(self):
@@ -131,23 +163,36 @@ class Monitor(Layout):
         self.test_btn.config(state=state if self.alerts.get() else "disabled")
         if not self.tray_ready:
             self.feedback.config(text=self.t("Трей Windows недоступен. Окно останется на панели задач.",
-                                            "Windows tray unavailable. The window will stay on the taskbar."), fg=AMBER)
+                                            "Windows tray unavailable. The window will stay on the taskbar."), fg=ui.AMBER)
         elif previous is False:
-            self.feedback.config(text=self.t("Значок трея восстановлен.", "Tray icon restored."), fg=MINT)
+            self.feedback.config(text=self.t("Значок трея восстановлен.", "Tray icon restored."), fg=ui.MINT)
 
     def save_options(self):
-        ok = preferences.save(self.lang, self.interval, self.alerts.get(), self.minimize.get())
+        ok = preferences.save(self.lang, self.interval, self.alerts.get(), self.minimize.get(), self.theme)
         message = self.t("Сохранено", "Saved") if ok else self.t(
             "Не удалось сохранить. Изменения действуют до выхода.", "Could not save. Changes apply until exit.")
-        self.feedback.config(text=message, fg=MINT if ok else AMBER)
+        self.feedback.config(text=message, fg=ui.MINT if ok else ui.AMBER)
         self.sync_tray()
 
     def language(self, lang):
         if lang == self.lang:
             return
-        self.clear_hover()
         self.lang = lang
         self.tray.set_language(lang)
+        self.rebuild_ui()
+
+    def set_theme(self, mode):
+        if self.theme == mode and (mode!="system" or ui.system_mode()==ui.current):
+            return
+        changed = self.theme != mode
+        self.theme = mode
+        ui.apply(mode)
+        self.rebuild_ui(save=changed)
+
+    def rebuild_ui(self, save=True):
+        self.clear_hover()
+        check_window = getattr(self,"check_window",None)
+        view, level, search = self.threats.view, self.threats.filter, self.threats.find.get()
         for timer in (self.notice_timer, self.banner_timer):
             if timer:
                 self.root.after_cancel(timer)
@@ -156,11 +201,22 @@ class Monitor(Layout):
             if not isinstance(widget, tk.Toplevel):
                 widget.destroy()
         self.rows.clear()
+        self.rendered.clear()
+        self.groups.clear()
         self.current = None
         self.build()
-        self.switch(self.mode)
+        self.threats.view, self.threats.filter = view, level
+        if search:
+            self.threats.find.set(search)
+        self.sync_tray()
+        self.configure_page()
+        self.render()
         self.update_badge()
-        self.save_options()
+        self.watch_dirty = True
+        if check_window and check_window.winfo_exists():
+            check_window.refresh_style()
+        if save:
+            self.save_options()
 
     def set_interval(self, value):
         if value == self.interval:
@@ -176,9 +232,12 @@ class Monitor(Layout):
         self.feedback.config(text=self.t("Запрос отправлен. Показ зависит от настроек Windows.",
                                          "Sent to Windows. Display depends on your notification settings.") if sent else
                              self.t("Windows не приняла уведомление.", "Windows did not accept this notification."),
-                             fg=MINT if sent else AMBER)
+                             fg=ui.MINT if sent else ui.AMBER)
 
     def focus_search(self):
+        if self.mode == THREATS:
+            self.threats.search.focus_set()
+            return
         if self.mode in (HOME, SETTINGS):
             self.switch(LIVE)
         self.search.focus_set()
@@ -202,9 +261,11 @@ class Monitor(Layout):
         self.groups.clear()
         self.current = None
         self.mode = mode
-        self.order = "name" if mode == STARTUP else "first"
+        self.order = "risk" if mode == STARTUP else "first"
         self.reverse = mode != STARTUP
         self.configure_page()
+        if mode == THREATS:
+            self.banner.pack_forget()
         if mode == REVIEW:
             self.banner.pack_forget()
             self.public.set(False)
@@ -213,11 +274,21 @@ class Monitor(Layout):
             self.refresh()
         self.render()
 
+    def toggle_startup_view(self):
+        self.order, self.reverse = "risk", False
+        if not self.full_startup.get():
+            for flag in (self.tasks_only, self.hidden_only, self.disabled_only):
+                flag.set(False)
+        self.rendered.clear()
+        self.configure_page()
+        self.render()
+
     def pause_text(self):
         return self.t("Продолжить","Resume") if self.paused else self.t("Пауза","Pause")
 
     def pause(self):
         self.paused = not self.paused
+        self.events.append((time.time(),"pause" if self.paused else "start",""))
         self.pause_btn.config(text=self.pause_text())
         self.last_sample = 0
         if not self.paused:
@@ -225,10 +296,14 @@ class Monitor(Layout):
         self.render()
 
     def refresh(self):
-        if self.mode == AUDIT:
+        if self.mode == THREATS:
+            self.schedule_watch(force=True)
+        elif self.mode == AUDIT:
             self.start("audit", outbound_audit.read)
         elif self.mode == STARTUP:
             self.start("startup", system_info.startup_entries)
+            self.watch.next_check["tasks"] = time.monotonic()+60
+            self.start("tasks", scheduled.read)
         else:
             self.start("tcp", snapshot)
             self.start("dns", domains.cached_domains)
@@ -254,6 +329,11 @@ class Monitor(Layout):
         threading.Thread(target=worker, daemon=True).start()
 
     def poll(self):
+        if self.theme == "system" and time.monotonic() >= self.theme_due:
+            self.theme_due = time.monotonic()+5
+            self.set_theme("system")
+        if self.drop and self.drop.paths:
+            check_view.inspect_path(self,self.drop.paths.popleft())
         for event in self.tray.events():
             if event == "exit":
                 self.quit()
@@ -261,7 +341,7 @@ class Monitor(Layout):
             if event in ("show", "review"):
                 self.restore()
                 if event == "review":
-                    self.switch(REVIEW)
+                    self.open_events()
         if self.tray_ready != self.tray.available:
             self.sync_tray()
             if self.hidden and not self.tray.available:
@@ -274,10 +354,11 @@ class Monitor(Layout):
                 if kind == "audit":
                     self.audit_warning = warning
                     self.audit = [Observation(c) for c in data]
+                    for item in self.audit:
+                        self.watch.rate(item)
                     redraw |= self.mode == AUDIT
-                elif kind == "startup":
-                    self.startup, self.startup_warning = data, warning
-                    redraw |= self.mode == STARTUP
+                elif kind in ("startup", "tasks", "processes", "protection", "files"):
+                    redraw |= self.watch_result(kind, data, warning)
                 elif kind == "dns":
                     self.dns, self.dns_warning = data, warning
                     if warning:
@@ -290,9 +371,12 @@ class Monitor(Layout):
                         self.last = time.time()
                         self.session.update(data, contiguous=bool(self.last_sample and
                                             now-self.last_sample < min(2.2, self.interval+0.7)))
+                        self.activity.append((self.last,self.session.samples[-1]))
+                        while self.activity and self.activity[0][0] < self.last-3600:
+                            self.activity.popleft()
                         self.last_sample = now if not self.paused else 0
                         self.tick_chart()
-                        self.notify()
+                        self.observe_network()
                         self.update_badge()
                     else:
                         self.last_sample = 0
@@ -303,11 +387,13 @@ class Monitor(Layout):
                             item.domains = self.names_for(item.c.remote)
         except queue.Empty:
             pass
+        self.watch_notices()
         if redraw and not self.hidden:
             self.render()
         elif self.mode in (AUDIT, STARTUP, SETTINGS) and not self.hidden:
             self.status()
         if not self.paused:
+            self.schedule_watch()
             if time.monotonic() >= self.due:
                 self.start("tcp", snapshot)
             if time.monotonic() >= self.dns_due:
@@ -325,25 +411,6 @@ class Monitor(Layout):
         self.save_options()
         if not self.alerts.get():
             self.banner.pack_forget()
-
-    def notify(self):
-        signals = self.session.signals
-        if not self.alerts.get() or not signals:
-            return
-        self.tray.notify(self.t("NetScope • На проверку","NetScope • Review"),
-                         self.t("Замечено внешнее соединение с отметкой. Откройте список для проверки.",
-                                "Flagged external connection detected. Click to review."))
-        if self.mode == REVIEW:
-            return
-        label = self.display_name(signals[0].c)[:52]
-        if len(signals) > 1:
-            label += f"   +{len(signals)-1}"
-        self.banner.config(text=self.t(f"●   Внешнее соединение с отметкой   /   {label}      Открыть список  →",
-                                       f"●   Flagged external connection   /   {label}      Review  →"))
-        self.banner.pack(before=self.content, fill="x", pady=(0,self.p(10)))
-        if self.banner_timer:
-            self.root.after_cancel(self.banner_timer)
-        self.banner_timer = self.root.after(12000, self.banner.pack_forget)
 
     def update_badge(self):
         count = len({x.c.app() for x in (*self.session.live.values(), *self.session.past) if x.reason})
@@ -365,7 +432,11 @@ class Monitor(Layout):
     def sort_value(self, item):
         k = self.order
         if self.mode == STARTUP:
-            return getattr(item, k).casefold()
+            level, values, _ = self.startup_view[item]
+            if k == "risk":
+                return ORDER.index(level), not item.concealed, values[1].casefold()
+            index = next(i for i,col in enumerate(self.columns) if col[0] == k)
+            return self.values(item)[index].casefold()
         if k == "first":
             return self.first_time(item)
         if k == "count":
@@ -378,13 +449,28 @@ class Monitor(Layout):
             return item.domains
         if k == "reason":
             return self.tr(item.reason).casefold()
+        if k == "name":
+            return self.display_name(item.c).casefold()
         value = getattr(item.c, k)
         return value.casefold() if isinstance(value, str) else value
 
     def filtered(self, query):
         if self.mode == STARTUP:
-            return [x for x in self.startup if query in " ".join(
-                (x.name, x.path, x.source, x.command)).casefold()]
+            tasks, hidden, disabled, risky = (v.get() for v in (
+                self.tasks_only,self.hidden_only,self.disabled_only,self.risky_only))
+            self.startup_view = {}
+            full = self.full_startup.get()
+            for x in (*self.startup, *self.tasks):
+                if full and ((tasks and not x.task) or (hidden and not x.concealed) or (disabled and x.enabled is not False)):
+                    continue
+                level, values, why = scheduled.describe(self,x)
+                if not full and not scheduled.in_short_list(x, level):
+                    continue
+                if risky and level not in ("high","review"):
+                    continue
+                if not query or query in " ".join((*values, x.path, why, *scheduled.short_values(self,x,values))).casefold():
+                    self.startup_view[x] = level, values, why
+            return list(self.startup_view)
         if self.mode == AUDIT:
             source = self.audit
         else:
@@ -398,7 +484,7 @@ class Monitor(Layout):
             apps = {}
             for item in source:
                 if item.reason:
-                    apps.setdefault(item.c.app(), []).append(item)
+                    apps.setdefault(item.c.display_group(), []).append(item)
             self.groups = {}
             for group in apps.values():
                 matches = [x for x in group if x.matches(query, public, True)]
@@ -414,11 +500,12 @@ class Monitor(Layout):
     def display_name(self, c):
         if not c.path and c.name == "Неизвестно":
             return self.tr(c.name)
-        return visible(c.name)
+        return visible(c.label(self.lang))
 
     def values(self, item):
         if self.mode == STARTUP:
-            return (visible(self.tr(item.name) if item.name == "(без имени)" else item.name), visible(self.tr(item.source)), visible(item.command))
+            values = self.startup_view[item][1]
+            return values if self.full_startup.get() else scheduled.short_values(self,item,values)
         c = item.c
         name = ("!   " if item.reason else "") + self.display_name(c)
         path = visible(c.path) or self.t("Недоступен", "Unavailable")
@@ -431,6 +518,10 @@ class Monitor(Layout):
                 local_time(item.first), count, path)
 
     def render(self):
+        if self.mode == THREATS:
+            self.status()
+            self.threats.refresh()
+            return
         if self.mode in (HOME, SETTINGS):
             self.status()
             if self.mode == HOME:
@@ -442,8 +533,15 @@ class Monitor(Layout):
         query = self.query.get().strip().casefold()
         items = self.filtered(query)
         items.sort(key=self.sort_value, reverse=self.reverse)
-        if self.mode == STARTUP:
-            caption = self.t(f"Записей: {len(items)}    /    Только просмотр", f"Entries: {len(items)}    /    Read only")
+        if self.mode == STARTUP and not self.full_startup.get():
+            flagged = sum(self.startup_view[x][0] in ("high","review") for x in items)
+            caption = self.t(f"Показано: {len(items)}    •    Требуют внимания: {flagged}",
+                             f"Showing: {len(items)}    •    Need attention: {flagged}")
+        elif self.mode == STARTUP:
+            tasks = sum(x.task for x in items)
+            hidden = sum(x.concealed for x in items)
+            caption = self.t(f"Автозагрузка: {len(items)-tasks}    •    Действия планировщика: {tasks}    •    Скрытые: {hidden}",
+                             f"Startup: {len(items)-tasks}    •    Scheduled actions: {tasks}    •    Hidden: {hidden}")
         elif self.mode == REVIEW:
             caption = self.t(f"Программ: {len(items)}    /    Отметки за текущий сеанс", f"Apps: {len(items)}    /    Flagged this session")
         else:
@@ -462,8 +560,8 @@ class Monitor(Layout):
                 self.rendered.pop(iid, None)
         for index, (iid, item) in enumerate(rows.items()):
             marked = self.mode != STARTUP and item.reason
-            tag = "marked" if marked else ("stripe" if index % 2 else "plain")
-            cache = (tag,) if self.mode == STARTUP else (item.status, tag, item.domains, len(self.groups[item]), item.reason)
+            tag = item.risk if self.mode != STARTUP else self.startup_view[item][0]
+            cache = (tag,) if self.mode == STARTUP else (item.status, tag, item.domains, len(self.groups[item]), item.reason, item.c.services)
             if self.mode == REVIEW:
                 cache += (self.external(item),)
             if self.rendered.get(iid) == cache:
@@ -488,7 +586,7 @@ class Monitor(Layout):
             if not self.table.selection():
                 first = next(iter(rows))
                 if previous_group:
-                    same = next((x for x in items if x.c.app() == former.c.app()
+                    same = next((x for x in items if x.c.display_group() == former.c.display_group()
                                  and (self.mode == REVIEW or
                                       (x.c.pid,x.c.started,x.c.remote,x.c.rport,x.c.local) ==
                                       (former.c.pid,former.c.started,former.c.remote,former.c.rport,former.c.local))), None)
@@ -508,8 +606,13 @@ class Monitor(Layout):
             return (self.t("Читаю журнал Windows…", "Reading Windows log…") if self.reading else
                     (self.tr(self.audit_warning) or self.t("За последний час нет записей.", "No records in the last hour.")) +
                     self.t("\nТекущие соединения доступны в разделе «Соединения».", "\nOpen Connections to see the live TCP table."))
-        if self.mode == STARTUP and not self.startup:
-            return self.t("Читаю автозагрузку…", "Reading startup entries…") if "startup" in self.active else self.tr(self.startup_warning) or self.t("Записей нет.", "No entries.")
+        if self.mode == STARTUP:
+            if {"startup","tasks"} & self.active:
+                return self.t("Читаю автозагрузку и планировщик…", "Reading startup and scheduled tasks…")
+            if not self.full_startup.get():
+                return self.t("Здесь нет подходящих записей. Попробуйте «Полный список».",
+                              "No matching entries here. Try the full list.")
+            return self.t("Нет записей. Проверьте поиск и фильтры.", "No entries. Check search and filters.")
         if self.mode not in (AUDIT, STARTUP) and self.warning:
             return self.tr(self.warning)
         if query or self.mode != STARTUP and (self.public.get() or self.mode != REVIEW and self.marked.get()):
@@ -524,15 +627,30 @@ class Monitor(Layout):
         caption = self.t("Пауза", "Paused") if self.paused else self.t("Ошибка TCP", "TCP error") if self.warning else "TCP"
         if self.last:
             caption += "   " + local_time(self.last)
-        self.pulse.config(text="●   " + caption, fg=AMBER if self.warning or self.paused else MINT)
-        loading = (self.mode == AUDIT and self.reading or self.mode == STARTUP and "startup" in self.active)
+        self.pulse.config(text="●   " + caption, fg=ui.AMBER if self.warning or self.paused else ui.MINT)
+        self.monitor_status.config(text="●   " + (caption if self.warning or self.paused else
+                                   self.t("Мониторинг активен","Monitoring active")),
+                                   fg=ui.AMBER if self.warning or self.paused else ui.MINT)
+        loading = (self.mode == AUDIT and self.reading or self.mode == STARTUP and {"startup","tasks"} & self.active)
+        if self.mode == STARTUP:
+            task_status = self.t("Читаю планировщик…","Reading tasks…") if "tasks" in self.active else (
+                self.t("Часть заданий недоступна.","Some tasks are unavailable.") if self.task_warning=="partial" else
+                self.t("Планировщик недоступен.","Task Scheduler unavailable.") if self.task_warning else "")
+            warning = "  ".join(filter(None,(self.tr(warning),task_status)))
         self.refresh_btn.config(state="disabled" if loading else "normal")
         if self.mode == HOME:
             sub = self.t("Сводка за сеанс", "Session overview")
             self.counter.config(text=sub + "    •    TCP  /  " + self.seconds_text())
         elif self.mode == SETTINGS:
             self.counter.config(text=self.t("Интерфейс и фоновый мониторинг","Interface and background monitoring"))
-        self.footer.config(text=self.tr(warning) or self.t(HINTS, EN_HINTS)[self.mode], fg=AMBER if warning else MUTED)
+        hint = self.t(HINTS, EN_HINTS)[self.mode]
+        if self.mode == HOME and getattr(self,"drop",None) and self.drop.enabled:
+            hint = self.t("Перетащите один файл в окно NetScope для проверки подписи и SHA-256 без запуска.",
+                          "Drop one file into NetScope to check its signature and SHA-256 without running it.")
+        if self.mode == STARTUP and not self.full_startup.get():
+            hint = self.t("Здесь видны программы при входе и загрузке, а также все записи с риском. Остальные — в полном списке.",
+                          "Showing startup and sign-in apps plus all flagged entries. Open the full list to see the rest.")
+        self.footer.config(text=self.tr(warning) or hint, fg=ui.AMBER if warning else ui.MUTED)
 
     def selected_path(self):
         if not self.current:
@@ -570,13 +688,20 @@ class Monitor(Layout):
             self.title.config(text=self.t("Выберите запись", "Select a row"))
             self.route_text.set(self.t("Двойной щелчок открывает карточку с дополнительными сведениями.", "Double-click a row to open file details."))
             self.meta_text.set("")
-            self.reason.config(text=self.t("Проверка встроенной подписи и SHA-256 выполняется локально.", "Embedded signature and SHA-256 checks run locally."), fg=MUTED)
+            self.reason.config(text=self.t("Проверка встроенной подписи и SHA-256 выполняется локально.", "Embedded signature and SHA-256 checks run locally."), fg=ui.MUTED)
             return
         if self.mode == STARTUP:
-            self.title.config(text=visible(self.tr(item.name) if item.name == "(без имени)" else item.name))
-            self.route_text.set(visible(item.command))
-            self.meta_text.set(self.tr(item.source))
-            self.reason.config(text=self.t("Записи показаны без запуска. Для ярлыков указан путь к самому ярлыку.", "Entries are listed without running them. Shortcut paths point to the shortcut itself."), fg=MUTED)
+            level, values, why = self.startup_view[item]
+            self.title.config(text=values[1])
+            if self.full_startup.get():
+                self.route_text.set(values[5])
+                self.meta_text.set("   •   ".join(v for v in values[2:5] if v != "—"))
+            else:
+                self.route_text.set(self.t("Задание планировщика", "Scheduled task") if item.task
+                                    else self.t("Программа автозагрузки", "Startup program"))
+                self.meta_text.set(self.t("Дважды нажмите на запись, чтобы посмотреть команду запуска.",
+                                          "Double-click the entry to see its command."))
+            self.reason.config(text=values[0]+"   •   "+why, fg=ui.COLORS[level][0])
             return
         c = item.c
         count = len(self.groups[item])
@@ -592,11 +717,15 @@ class Monitor(Layout):
         self.title.config(text=f"{self.display_name(c)}    /    {stamp}")
         self.route_text.set((self.t(f"Одна из {count} связей   ·   ", f"One of {count} connections   ·   ") if count > 1 else "") + route)
         self.meta_text.set(self.t(f"Родитель: {c.parent or 'нет данных'}     •     DNS (возможно): {self.dns_hint(item)}", f"Parent: {c.parent or 'unknown'}     •     Possible DNS name: {self.dns_hint(item)}"))
+        if c.services:
+            self.meta_text.set(self.t("Службы процесса: ", "Hosted services: ") + visible(c.service_list()) + "   •   " + self.meta_text.get())
         note = self.tr(item.reason) or (self.t("Соединение закрылось до определения владельца. Восстановить его по одному IP нельзя.", "The connection closed before its owner was identified. An IP alone cannot identify the owner.")
                                if c.state == "TIME_WAIT" and not c.pid else
                                self.t("Путь недоступен. Windows могла ограничить доступ или процесс уже завершился.", "Path unavailable. Windows may have restricted access or the process has exited.")
                                if not c.path else self.t("Нет отметок по имени и пути. Это не гарантирует безопасность файла.", "No name or path flags. This does not guarantee file safety."))
-        self.reason.config(text=note[:1].upper()+note[1:], fg=AMBER if item.reason else MUTED)
+        if item.risk == "normal":
+            note = self.t("Подпись верна. Явных признаков риска не найдено.", "Valid signature. No obvious flags.")
+        self.reason.config(text=level_name(self.t, item.risk) + "   •   " + note, fg=ui.COLORS[item.risk][0])
 
     def details(self):
         item = self.current
@@ -604,8 +733,9 @@ class Monitor(Layout):
             return
         path = self.selected_path()
         if self.mode == STARTUP:
-            self.show_card(self.values(item)[0], path, [(self.t("Источник", "Source"), self.tr(item.source)), (self.t("Команда", "Command"), item.command)],
-                           "", lambda result: None)
+            _, values, why = self.startup_view[item]
+            facts = [(col[1], value) for col,value in zip(self.startup_columns,values) if col[0] != "name" and value != "—"]
+            self.show_card(values[1], path, facts, why, lambda result: self.card_result(path, result))
             return
         c = item.c
         arrow = "→" if self.mode == AUDIT else "↔"
@@ -616,6 +746,12 @@ class Monitor(Layout):
             (self.t("Соединение", "Connection"), f"{c.protocol}    {endpoint(c.local, c.lport)}   {arrow}   {endpoint(c.remote, c.rport)}"),
             (self.t("DNS (возможно)", "Possible DNS name"), self.dns_hint(item)),
         ]
+        if c.services:
+            facts.insert(1, (self.t("Службы процесса", "Hosted services"), c.service_list()))
+            if len(c.services) > 1:
+                facts.insert(2, (self.t("Общий процесс", "Shared process"),
+                                 self.t("По PID нельзя определить, какая служба открыла соединение.",
+                                        "The PID alone cannot identify the service that opened this connection.")))
         if self.mode == AUDIT:
             facts.append((self.t("Журнал Windows", "Windows log"), self.t(f"5156, запись {c.event_id}   /   {local_time(c.timestamp, True)}", f"5156, record {c.event_id}   /   {local_time(c.timestamp, True)}")))
         else:
@@ -629,10 +765,7 @@ class Monitor(Layout):
                           (self.t(f" и ещё {len(addresses)-8}", f" and {len(addresses)-8} more") if len(addresses)>8 else "")))
 
         def finished(result):
-            if result.sha256 and item.file_flag != result.flag:
-                item.file_flag = result.flag
-                self.update_badge()
-                self.render()
+            self.card_result(path, result)
 
         self.show_card(self.display_name(c), path, facts, self.tr(item.reason), finished,
                        c.remote if scope(c.remote) == "Публичный" else "", self.remember_host)
@@ -653,7 +786,9 @@ class Monitor(Layout):
         self.notice_timer = self.root.after(1600, lambda: self.copy_btn.config(text=self.t("Копировать путь", "Copy path")))
 
     def reveal(self):
-        path = self.selected_path()
+        self.reveal_file(self.selected_path())
+
+    def reveal_file(self, path):
         if not file_info.is_local_file(path):
             messagebox.showinfo("NetScope", self.t("Нужен доступный файл на локальном диске без перенаправлений.", "Select a local file without links or redirects in its path."))
             return

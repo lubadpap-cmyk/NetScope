@@ -1,256 +1,353 @@
-"""Session overview drawn from the same observations as the connection table."""
+"""Local session overview. All counters, curves and alerts use real observations."""
 from collections import Counter
+from datetime import datetime
 from itertools import chain
+from math import cos, sin, pi
+import time
 import tkinter as tk
 
-from .model import scope, visible
-from .views import AMBER, CARD, INK, LINE, MINT, MUTED, PAPER, SOFT, TEAL
+from . import check_view, theme as ui
+from .model import scope, visible, local_time
 
 
-BLUE = "#81b6ff"
-LILAC = "#b4a1ff"
+def history_points(samples, end, seconds, limit=220):
+    """Keep the peak in each time bucket, and the actual last measurement."""
+    start = end-seconds
+    buckets = {}
+    for stamp,count in reversed(samples):
+        if stamp < start:
+            break
+        bucket = int((stamp-start)*limit/seconds)
+        if bucket not in buckets or buckets[bucket][1]<count:
+            buckets[bucket] = stamp,count
+    result = list(reversed(buckets.values()))
+    if result and result[-1] != samples[-1]:
+        result.append(samples[-1])
+    return result
 
 
 class Dashboard(tk.Frame):
-    def __init__(self, parent, app):
-        super().__init__(parent, bg=PAPER)
-        self.app = app
-        self.p = p = app.p
-        self.ru = app.lang == "ru"
-        self.samples = ()
-        self.totals = (0, 0, 0)
-        self.leaders = []
-        self.rows = []
+    def __init__(self,parent,app):
+        super().__init__(parent,bg=ui.PAPER)
+        self.app,self.p,self.t = app,app.p,app.t
+        p,t = self.p,self.t
+        self.columnconfigure(0,weight=3,uniform="wide")
+        self.columnconfigure(1,weight=2,uniform="wide")
+        for i,weight in enumerate((31,40,29)):
+            self.rowconfigure(i,weight=weight,uniform="sections")
+        self.hero = self.panel(0,0,2,self.draw_hero)
+        self.plot = self.panel(1,0,1,self.draw_chart)
+        self.top = self.panel(1,1,1,self.draw_leaders)
+        self.recent = self.panel(2,0,2,self.draw_events)
+        self.leaders,self.recent_rows,self.points = [],[],[]
         self.hover = None
-        self.chart_hover = None
-        self.metrics = []
-        tr = self.tr
-        for col in range(4):
-            self.columnconfigure(col, weight=1, uniform="cards")
-        for row, weight in enumerate((2, 5, 5)):
-            self.rowconfigure(row, weight=weight, uniform="bands")
-
-        specs = (
-            (tr("Соединения TCP", "TCP connections"), MINT, lambda: app.navigate(0)),
-            (tr("С публичным IP", "To public IPs"), BLUE, lambda: app.navigate(0, public=True)),
-            (tr("Программы сейчас", "Active apps"), LILAC, lambda: app.navigate(0)),
-            (tr("На проверку за сеанс", "Flagged this session"), AMBER, lambda: app.navigate(3)),
-        )
-        for col, (title, color, action) in enumerate(specs):
-            canvas = self.panel(0, col)
-            self.metrics.append((canvas, title, color))
-            self.clickable(canvas, action)
-            canvas.bind("<Configure>", lambda e, i=col: self.draw_metric(i))
-        self.plot = self.panel(1, 0, 2)
-        self.mix = self.panel(1, 2, 2)
-        self.top = self.panel(2, 0, 4)
-        self.clickable(self.plot, lambda: app.navigate(1))
-        self.plot.bind("<Motion>", self.hover_chart)
-        self.plot.bind("<Leave>", self.leave_chart, add="+")
-        self.plot.bind("<Configure>", lambda e: self.draw_chart())
-        self.mix.bind("<Configure>", lambda e: self.draw_mix())
-        self.top.bind("<Configure>", lambda e: self.draw_leaders())
-        self.top.bind("<Motion>", lambda e: self.highlight(e.y))
-        self.top.bind("<Leave>", lambda e: self.highlight(-1))
-        self.top.bind("<Button-1>", self.select_row)
-        self.values = (None,)*4
+        self.counts = (0,0,0,0)
+        self.last_key = None
+        self.report_key = self.event_key = None
+        self.last_draw = 0
+        app.check_btn = app.button(self.hero,t("Проверить компьютер","Check computer"),
+                                   lambda:check_view.open_check(app),True)
+        app.file_btn = app.button(self.hero,t("Проверить файл","Check file"),
+                                  lambda:check_view.inspect_path(app))
+        self.periods = []
+        for n,label in ((60,t("1 мин","1 min")),(300,t("5 мин","5 min")),(3600,t("1 ч","1 h"))):
+            button = app.button(self.plot,label,lambda period=n:self.choose_period(period))
+            button.config(padx=p(8),pady=p(3),font=app.font(12,True))
+            self.periods.append((n,button))
+        self.choose_period(app.period)
+        self.plot.bind("<Motion>",self.chart_motion)
+        self.plot.bind("<Leave>",lambda e:self.chart_motion(None))
+        self.plot.bind("<Button-1>",lambda e:app.navigate(0))
+        self.plot.config(cursor="hand2")
+        self.top.bind("<Button-1>",self.leader_click)
+        self.recent.bind("<Button-1>",self.event_click)
+        for panel in (self.top,self.recent):
+            panel.config(cursor="hand2")
         self.refresh()
 
-    def tr(self, ru, en):
-        return ru if self.ru else en
-
-    def panel(self, row, col, span=1):
-        c = tk.Canvas(self, bg=CARD, width=1, height=1, bd=0, highlightthickness=1,
-                      highlightbackground=LINE, highlightcolor=MINT)
-        gap = self.p(6)
-        c.grid(row=row, column=col, columnspan=span, sticky="nsew",
-               padx=(gap if col else 0, gap if col+span<4 else 0),
-               pady=(gap if row else 0, gap if row<2 else 0))
+    def panel(self,row,col,span,draw):
+        c = tk.Canvas(self,bg=ui.PAPER,width=1,height=1,highlightthickness=0,bd=0)
+        gap = self.p(7)
+        c.grid(row=row,column=col,columnspan=span,sticky="nsew",
+               padx=(gap if col else 0,gap if not col and span==1 else 0),
+               pady=(gap if row else 0,gap if row<2 else 0))
+        c.bind("<Configure>",lambda e:draw())
         return c
 
-    @staticmethod
-    def clickable(panel, action):
-        panel.config(takefocus=True, cursor="hand2")
-        for event in ("<Button-1>", "<Return>", "<space>"):
-            panel.bind(event, lambda e: action())
-        panel.bind("<Enter>", lambda e: panel.config(highlightbackground=TEAL))
-        panel.bind("<Leave>", lambda e: panel.config(highlightbackground=LINE))
+    def base(self,c):
+        w,h = c.winfo_width(),c.winfo_height()
+        c.delete("all")
+        if w>10 and h>10:
+            ui.rounded(c,1,1,w-2,h-2,self.p(16),ui.CARD,ui.LINE)
+        return w,h
 
-    def text(self, canvas, x, y, value, size=13, color=INK, bold=False, anchor="w"):
-        return canvas.create_text(x, y, text=value, font=self.app.font(size, bold),
-                                  fill=color, anchor=anchor)
+    def text(self,c,x,y,string,size=14,color=None,bold=False,anchor="w",limit=None,icon=False):
+        font = ("Segoe MDL2 Assets",-self.p(size)) if icon else self.app.font(size,bold)
+        string = str(string)
+        if limit and int(c.tk.call("font","measure",font,string))>limit:
+            lo,hi = 0,len(string)
+            while lo<hi:
+                mid = (lo+hi+1)//2
+                if int(c.tk.call("font","measure",font,string[:mid]+"…"))<=limit:
+                    lo = mid
+                else:
+                    hi = mid-1
+            string = string[:lo]+"…"
+        return c.create_text(x,y,text=string,fill=color or ui.INK,font=font,anchor=anchor)
 
     def refresh(self):
-        session = self.app.session
-        active = [x.c for x in session.live.values() if x.c.state != "TIME_WAIT"]
-        types = Counter(scope(c.remote) for c in active)
-        public = types["Публичный"] + types["Public"]
-        own = types["Этот ПК"] + types["This PC"]
-        self.totals = public, len(active)-public-own, own
-        self.samples = tuple(session.samples)[-60:]
-        grouped = Counter(c.app() for c in active if c.pid)
-        names = {c.app(): (c.name, c.path) for c in active if c.pid}
-        self.leaders = [(names[key], n) for key, n in sorted(
-            grouped.items(), key=lambda pair: (-pair[1], names[pair[0]][0].casefold()))[:6]]
-        marked = {x.c.app() for x in chain(session.live.values(), session.past) if x.reason}
-        self.values = ((len(active), public, len(grouped), len(marked))
-                       if self.samples else (None,)*4)
-        for i in range(4):
-            self.draw_metric(i)
-        self.draw_chart()
-        self.draw_mix()
-        self.draw_leaders()
-
-    def draw_metric(self, index):
-        c, title, color = self.metrics[index]
-        w, h = c.winfo_width(), c.winfo_height()
-        c.delete("all")
-        if min(w, h) < 10:
-            return
-        p = self.p
-        value = self.values[index]
-        c.create_rectangle(1, 1, p(3), h-1, fill=color, outline="")
-        self.text(c, p(14), h*.27, title, 12 if w<p(207) else 14, MUTED, True)
-        self.text(c, p(14), h*.67, "—" if value is None else str(value),
-                  24 if h<p(83) else 31, color, True)
-        self.text(c, w-p(14), h*.67, "↗", 18, MUTED, anchor="e")
-
-    def hover_chart(self, event):
-        fraction = (event.x-self.p(45))/max(1, self.plot.winfo_width()-self.p(65))
-        index = round(fraction*59) - (60-len(self.samples))
-        selected = index if 0 <= index < len(self.samples) else None
-        if selected != self.chart_hover:
-            self.chart_hover = selected
+        app = self.app
+        live = [i.c for i in app.session.live.values() if i.c.state!="TIME_WAIT"]
+        groups = Counter(c.display_group() for c in live if c.pid)
+        labels = {c.display_group():(c.label(app.lang),c.services[0][0] if c.services else c.path or c.name)
+                  for c in live if c.pid}
+        leaders = [(labels[k],n) for k,n in groups.most_common(6)]
+        counts = len(live),sum(scope(c.remote)=="Публичный" for c in live),len(groups),len({
+            item.c.app() for item in chain(app.session.live.values(),app.session.past) if item.reason})
+        key = (leaders,counts,bool(app.warning))
+        self.counts = counts
+        if self.last_key!=key:
+            self.last_key = key
+            self.leaders = leaders
+            self.draw_leaders()
+        if time.monotonic()-self.last_draw>.22 or app.paused:
             self.draw_chart()
+        self.update_events()
 
-    def leave_chart(self, event):
-        self.chart_hover = None
+    def update_events(self):
+        app = self.app
+        running = getattr(getattr(app,"check_window",None),"running",False)
+        key = (app.last_report,running)
+        if self.report_key!=key:
+            self.report_key = key
+            self.draw_hero()
+        key = (len(app.events),app.events[-1],app.watch.history[0] if app.watch.history else None)
+        if self.event_key!=key:
+            self.event_key = key
+            self.draw_events()
+
+    def draw_hero(self):
+        c,p,t = self.hero,self.p,self.t
+        w,h = self.base(c)
+        if w<p(300) or h<p(75):
+            return
+        report = self.app.last_report
+        color = ui.MINT
+        title = t("Проверьте компьютер","Check your computer")
+        note = t("Защита Windows, автозагрузка, драйверы и сеть","Windows protection, startup, drivers and network")
+        label = t("Локальная проверка","Local check")
+        symbol = "scan"
+        if report:
+            stamp,high,review,partial,unknown = report
+            label = t("Проверка  ·  ","Checked  ·  ")+local_time(stamp,True)
+            if high or review:
+                color = ui.RED if high else ui.AMBER
+                title = t(f"Высокий риск: {high}    На проверку: {review}",
+                          f"High risk: {high}    Review: {review}")
+                symbol = "alert"
+            elif unknown+partial>=10:
+                title = t("Недостаточно данных","Insufficient data")
+                color,symbol = ui.BLUE,"scan"
+            else:
+                title = t("Высоких рисков не выявлено","No high risks detected")
+                symbol = "check"
+            note = t(f"Проверено частично: {partial}    •    Нет данных: {unknown}",
+                     f"Partially checked: {partial}    •    No data: {unknown}")
+        running = getattr(getattr(self.app,"check_window",None),"running",False)
+        if running:
+            title,note = t("Идёт проверка…","Checking…"),t("Анализируем доступные данные Windows","Reading available Windows data")
+            symbol,color = "scan",ui.BLUE
+        end = ui.blend(ui.CARD,color,.12)
+        # Keep the rounded corners clear of the gradient.
+        for i in range(50):
+            x = w*(.30+i*.013)
+            c.create_rectangle(x,2,x+w*.013+1,h-3,fill=ui.blend(ui.CARD,end,i/49),outline="")
+        ui.rounded(c,w*.85,2,w-3,h-3,p(14),end)
+        x = p(23)
+        compact = h<p(155)
+        short = h<p(143)
+        if not short:
+            self.text(c,x,h*.16,label,12,color,True)
+        self.text(c,x,h*(.20 if short else .39),title,21 if compact or w<p(900) else 26,ui.INK,True,limit=w*.65)
+        self.text(c,x,h*(.45 if short else .58),note,12 if compact else 14,ui.MUTED,limit=w*.64)
+        self.app.check_btn.config(text=t("Открыть отчёт","Open report") if report or running else
+                                  t("Проверить компьютер","Check computer"))
+        self.app.check_btn.place(x=x,y=h-p(10 if compact else 17),anchor="sw")
+        self.app.file_btn.place(x=x+self.app.check_btn.winfo_reqwidth()+p(10),y=h-p(10 if compact else 17),anchor="sw")
+        self.shield(w*.815,h*.5,min(h*.46,w*.128),color,end,symbol)
+
+    def shield(self,x,y,r,color,bg,symbol):
+        c,p = self.hero,self.p
+        for factor,weight in ((1,.2),(.81,.36),(.62,.42)):
+            a = r*factor
+            c.create_oval(x-a,y-a,x+a,y+a,outline=ui.blend(bg,color,weight),
+                          dash=(2,5) if factor==.81 else ())
+        for angle,factor in ((pi,1),(-.23,.81),(1.95,.81),(-2.18,.81),(.62,1)):
+            a,b = x+cos(angle)*r*factor,y+sin(angle)*r*factor
+            s = p(3)
+            c.create_oval(a-s,b-s,a+s,b+s,fill=color,outline="")
+        for size,shade in ((1,.29),(.81,.15)):
+            a = r*size
+            points = [(x+u*a,y+v*a) for u,v in
+                      ((0,-.49),(.406,-.33),(.39,.06),(.32,.22),(.2,.36),(0,.49),
+                       (-.2,.36),(-.32,.22),(-.39,.06),(-.406,-.33))]
+            c.create_polygon(*points,fill=ui.blend(bg,color,shade),outline=color if size==1 else ui.blend(bg,color,.55),
+                             width=p(2) if size==1 else 1)
+        if symbol=="check":
+            c.create_line(x-r*.18,y,x-r*.05,y+r*.13,x+r*.19,y-r*.15,width=p(4),fill=color,
+                          joinstyle="round",capstyle="round")
+        elif symbol=="alert":
+            self.text(c,x,y,"!",int(.44*r/self.app.scale),color,True,"center")
+        else:
+            c.create_line(x-r*.25,y,x-r*.13,y,x-r*.06,y-r*.14,x+r*.04,y+r*.14,
+                          x+r*.12,y,x+r*.25,y,width=p(3),fill=color,joinstyle="round")
+
+    def choose_period(self,period):
+        self.app.period = period
+        for n,b in self.periods:
+            b.config(bg=ui.ACTIVE if n==period else ui.SOFT, fg=ui.MINT if n==period else ui.MUTED)
+        self.draw_chart()
+
+    def chart_motion(self,event):
+        self.hover = event.x if event else None
         self.draw_chart()
 
     def draw_chart(self):
-        c, p, tr = self.plot, self.p, self.tr
-        w, h = c.winfo_width(), c.winfo_height()
-        c.delete("all")
-        if w < p(150) or h < p(92):
+        c,p,t = self.plot,self.p,self.t
+        w,h = self.base(c)
+        if w<p(260) or h<p(110):
             return
-        self.text(c, p(15), p(22), tr("Активность TCP", "TCP activity"), 15, INK, True)
-        samples = self.samples
-        if not samples:
-            self.text(c, w/2, h/2, self.empty_message(), 13, MUTED, anchor="center")
+        self.last_draw = time.monotonic()
+        self.text(c,p(19),p(25),t("Активность TCP","TCP activity"),16,bold=True)
+        right = w-p(17)
+        for n,b in reversed(self.periods):
+            b.place(x=right,y=p(25),anchor="e")
+            right -= b.winfo_reqwidth()+p(4)
+        live,public,_,_ = self.counts
+        self.text(c,p(19),p(61),str(live) if self.app.last else "—",26,bold=True)
+        self.text(c,p(96),p(63),t(f"Всего   •   Внешних: {public}",f"Total   •   Public: {public}"),12,ui.MUTED)
+        a,b,top,bottom = p(19),w-p(20),p(88),h-p(33)
+        if bottom<=top:
             return
-        hovered = self.chart_hover is not None and self.chart_hover < len(samples)
-        i = self.chart_hover if hovered else len(samples)-1
-        summary = (tr("Снимок", "Sample") + f" {i+1}   ·   {samples[i]}" if hovered
-                   else tr("Пик", "Peak") + f"  {max(samples)}")
-        self.text(c, w-p(16), p(22), summary, 13, MINT, True, "e")
-        left, top, right, bottom = p(45), p(49), w-p(20), h-p(33)
-        divisions = 2 if h < p(200) else 4
-        step = max(1, (max(samples)+divisions-1)//divisions)
-        for k in range(divisions+1):
-            y = bottom - k*(bottom-top)/divisions
-            c.create_line(left, y, right, y, fill=LINE, dash=(3,3))
-            self.text(c, left-p(8), y, k*step, 11, MUTED, anchor="e")
-        coords = [(right-(len(samples)-1-j)*(right-left)/59,
-                   bottom-n*(bottom-top)/(step*divisions)) for j, n in enumerate(samples)]
-        if len(coords) > 1:
-            c.create_polygon((coords[0][0],bottom), *coords, (right,bottom),
-                             fill="#16383a", outline="")
-            c.create_line(*coords, fill=TEAL, width=p(2), joinstyle="round")
-        x,y = coords[i]
-        if hovered:
-            c.create_line(x,top,x,bottom,fill=MUTED,dash=(2,3))
-        r = p(4)
-        c.create_oval(x-r,y-r,x+r,y+r,fill=MINT,outline=CARD)
-        self.text(c, p(15), h-p(14), tr("До 60 снимков", "Up to 60 samples"), 12, MUTED)
-        interval = f"{self.app.interval:g}"
-        suffix = interval.replace(".", ",") + " с" if self.ru else interval+" s"
-        current = (tr("Пауза", "Paused") if self.app.paused else
-                   tr("Интервал ", "Interval ") + suffix)
-        self.text(c, w-p(16), h-p(14), current, 12, MUTED, anchor="e")
-
-    def draw_mix(self):
-        c, p, tr = self.mix, self.p, self.tr
-        w,h = c.winfo_width(), c.winfo_height()
-        c.delete("all")
-        if w < p(250) or h < p(100):
-            return
-        self.text(c, p(15), p(22), tr("Адреса соединений", "Connection endpoints"), 15, INK, True)
-        names = (tr("Публичные", "Public"), tr("Другие адреса", "Other addresses"),
-                 tr("Этот компьютер", "This computer"))
-        colors = (BLUE, LILAC, TEAL)
-        total = sum(self.totals)
-        radius = min(w*.168, (h-p(60))/2, p(83))
-        x,y = radius+p(19), (h+p(26))/2
-        bounds = x-radius,y-radius,x+radius,y+radius
-        c.create_oval(*bounds, fill=SOFT, outline="")
-        start = 90
-        for i, (n, name, color) in enumerate(zip(self.totals,names,colors)):
-            if n:
-                angle = 360*n/total
-                if n == total:
-                    c.create_oval(*bounds, fill=color, outline="")
-                else:
-                    c.create_arc(*bounds, fill=color, outline="", start=start, extent=-angle)
-                start -= angle
-            row_y = y+(i-1)*min(p(39), (h-p(50))/3)
-            dot = x+radius+p(23)
-            r = p(4)
-            c.create_oval(dot-r,row_y-r,dot+r,row_y+r,fill=color,outline="")
-            self.text(c, dot+p(12), row_y, name, 13, MUTED)
-            self.text(c, w-p(18), row_y, n if self.samples else "—", 14, INK, True, "e")
-        r = radius*.76
-        c.create_oval(x-r,y-r,x+r,y+r,fill=CARD,outline="")
-        self.text(c,x,y,total if self.samples else "—",17 if radius < p(60) else 24,INK,True,"center")
-
-    def empty_message(self):
-        if self.app.warning:
-            return self.tr("Данные недоступны", "Data unavailable")
-        return self.tr("Получаю данные…", "Waiting for data…")
+        for j in range(4):
+            y = top+(bottom-top)*j/3
+            c.create_line(a,y,b,y,fill=ui.LINE,dash=(3,4))
+        end = self.app.last or time.time()
+        span = self.app.period
+        points = history_points(self.app.activity,end,span)
+        limit = max(1,max((n for stamp,n in points),default=1))
+        coords = [(b-(end-stamp)/span*(b-a),bottom-(bottom-top)*n/limit) for stamp,n in points]
+        for j in range(5):
+            when = end-span*(1-j/4)
+            self.text(c,a+(b-a)*j/4,h-p(16),datetime.fromtimestamp(when).strftime("%H:%M:%S" if span<=300 else "%H:%M"),
+                      11,ui.MUTED,anchor="w" if j==0 else "e" if j==4 else "center")
+        if len(coords)>1:
+            c.create_polygon((coords[0][0],bottom),*coords,(coords[-1][0],bottom),fill=ui.ACTIVE,outline="")
+            c.create_line(*coords,fill=ui.MINT,width=p(2),joinstyle="round")
+        if coords:
+            i = min(range(len(coords)),key=lambda j:abs(coords[j][0]-self.hover)) if self.hover is not None else -1
+            x,y = coords[i]
+            if self.hover is not None:
+                c.create_line(x,top,x,bottom,fill=ui.MUTED,dash=(2,3))
+                self.text(c,b,p(62),f"{local_time(points[i][0])}  ·  {points[i][1]}",12,ui.MINT,True,"e")
+            s = p(4)
+            c.create_oval(x-s,y-s,x+s,y+s,fill=ui.MINT,outline=ui.CARD)
 
     def draw_leaders(self):
-        c, p, tr = self.top, self.p, self.tr
-        w,h = c.winfo_width(), c.winfo_height()
-        c.delete("all")
-        self.rows = []
-        if w < p(280) or h < p(72):
+        c,p,t = self.top,self.p,self.t
+        w,h = self.base(c)
+        self.targets = []
+        if w<p(160) or h<p(82):
             return
-        self.text(c, p(15), p(22), tr("Программы с наибольшим числом связей",
-                  "Apps with the most connections"), 15, INK, True)
-        self.text(c, w-p(18), p(22), tr("Соединения TCP", "TCP connections"), 12, MUTED, True, "e")
+        self.text(c,p(18),p(25),t("Программы","Applications")+f"  ·  {self.counts[2]}",16,bold=True)
+        self.text(c,w-p(17),p(25),t("Связи","TCP"),12,ui.MUTED,anchor="e")
         if not self.leaders:
-            msg = (self.tr("Нет активных соединений с известным процессом", "No active connections with a known process")
-                   if self.samples else self.empty_message())
-            self.text(c, w/2, h/2+p(15), msg, 14, MUTED, anchor="center")
+            self.text(c,w/2,h*.56,t("Нет активных связей","No active connections"),13,ui.MUTED,anchor="center")
             return
-        capacity = min(6,max(1,int((h-p(52))/p(29))))
-        line = min(p(42), (h-p(52))/capacity)
-        peak = self.leaders[0][1]
-        for i, ((name, path), n) in enumerate(self.leaders[:capacity]):
+        cap = max(1,min(4,int((h-p(45))/p(35))))
+        line = (h-p(54))/cap
+        for i,((name,query),n) in enumerate(self.leaders[:cap]):
             y = p(44)+(i+.5)*line
-            self.rows.append((y-line/2,y+line/2,path or name))
-            if self.hover == i:
-                c.create_rectangle(p(4),y-line/2,w-p(4),y+line/2,fill=SOFT,outline="")
-            self.text(c, p(16), y, f"{i+1:02d}", 12, MUTED, True)
-            display = visible(name) if name != "Неизвестно" else tr("Неизвестно","Unknown")
-            start = w*.39
-            label = self.text(c, p(53), y, display, 14, INK, True)
-            while c.bbox(label)[2] > start-p(14) and len(display)>2:
-                display = display[:-2]
-                c.itemconfigure(label, text=display+"…")
-            end = w-p(96)
-            c.create_line(start,y,end,y,fill=LINE,width=p(6),capstyle="round")
-            c.create_line(start,y,start+(end-start)*n/peak,y,fill=TEAL,width=p(6),capstyle="round")
-            self.text(c,w-p(18),y,n,14,MINT,True,"e")
+            color = (ui.BLUE,ui.MINT,ui.LILAC,ui.AMBER)[i]
+            self.targets.append((y-line/2,y+line/2,query))
+            ui.rounded(c,p(16),y-p(14),p(44),y+p(14),p(8),ui.blend(ui.CARD,color,.14))
+            self.text(c,p(30),y,visible(name)[:1].upper(),14,color,True,"center")
+            self.text(c,p(55),y-p(6),visible(self.app.tr(name)),13,bold=True,limit=w-p(110))
+            self.text(c,w-p(17),y,n,13,bold=True,anchor="e")
+            start,end = p(57),w-p(58)
+            for length,shade in ((1,ui.SOFT),(n/self.leaders[0][1],color)):
+                c.create_line(start,y+p(9),start+(end-start)*length,y+p(9),fill=shade,width=p(5),capstyle="round")
 
-    def highlight(self, y):
-        index = next((i for i,(a,b,_) in enumerate(self.rows) if a<=y<b), None)
-        if index != self.hover:
-            self.hover = index
-            self.top.config(cursor="hand2" if index is not None else "")
-            self.draw_leaders()
-
-    def select_row(self, event):
-        for a,b,query in self.rows:
-            if a <= event.y < b:
-                self.app.navigate(0, query=query)
+    def leader_click(self,event):
+        for a,b,query in self.targets:
+            if a<=event.y<b:
+                self.app.navigate(0,query=query)
                 return
+        self.app.navigate(0)
+
+    def event_list(self):
+        t = self.t
+        events = []
+        titles = {"start": t("Мониторинг запущен","Monitoring started"),
+                  "pause": t("Мониторинг приостановлен","Monitoring paused"),
+                  "report": t("Проверка компьютера завершена","Computer check completed")}
+        for stamp,key,value in self.app.events:
+            if key=="report":
+                value = t("Охват ","Coverage ")+value
+            events.append((stamp,titles[key],value or "NetScope",key,ui.BLUE if key=="report" else ui.MUTED))
+        for entry in self.app.watch.history:
+            events.append((entry.at,self.app.tr(entry.reason),visible(entry.name),"risk",ui.COLORS[entry.level][0]))
+        return sorted(events,key=lambda e:-e[0])
+
+    def draw_events(self):
+        c,p,t = self.recent,self.p,self.t
+        w,h = self.base(c)
+        if w<p(200) or h<p(60):
+            return
+        self.text(c,p(20),p(23),t("Последние события","Recent events"),16,bold=True)
+        self.text(c,w-p(19),p(23),t("Все события  →","All events  →"),13,ui.MINT,True,anchor="e")
+        self.recent_rows = []
+        cap = min(3,max(1,int((h-p(45))/p(41))))
+        line = (h-p(49))/cap
+        for i,(stamp,title,value,key,color) in enumerate(self.event_list()[:cap]):
+            y = p(43)+(i+.5)*line
+            self.recent_rows.append((y-line/2,y+line/2,key,stamp))
+            c.create_line(p(20),y-line/2,w-p(20),y-line/2,fill=ui.LINE)
+            ui.rounded(c,p(20),y-p(14),p(49),y+p(14),p(9),ui.blend(ui.CARD,color,.13))
+            icon = {"report":"\ue73e","start":"\ue768","pause":"\ue769","risk":"\ue7ba"}[key]
+            self.text(c,p(34),y,icon,15,color,anchor="center",icon=True)
+            self.text(c,p(61),y,title[:1].upper()+title[1:],13,ui.INK,True,limit=w-p(393))
+            self.text(c,w-p(148),y,value,12,color,anchor="e",limit=p(173))
+            self.text(c,w-p(48),y,local_time(stamp),12,ui.MUTED,anchor="e")
+            self.text(c,w-p(20),y,"›",20,ui.MUTED,anchor="e")
+
+    def event_click(self,event):
+        for a,b,key,stamp in self.recent_rows:
+            if a<=event.y<b and key=="risk":
+                self.app.open_events()
+                return
+            if a<=event.y<b and key=="report" and self.app.last_report and stamp==self.app.last_report[0]:
+                check_view.open_check(self.app)
+                return
+        self.show_events()
+
+    def show_events(self):
+        app,t,p = self.app,self.t,self.p
+        win = tk.Toplevel(app.root,bg=ui.PAPER)
+        win.title(t("События сеанса","Session events"))
+        win.transient(app.root)
+        win.after_idle(ui.titlebar,win)
+        win.geometry(f"{min(p(750),win.winfo_screenwidth()-60)}x{min(p(525),win.winfo_screenheight()-85)}")
+        win.bind("<Escape>",lambda e:win.destroy())
+        app.label(win,t("События сеанса","Session events"),20,bold=True).pack(anchor="w",padx=p(18),pady=p(14))
+        log = tk.Text(win,bg=ui.CARD,fg=ui.INK,bd=0,highlightthickness=0,wrap="word",font=app.font(14),
+                      padx=p(14),pady=p(12),spacing3=p(10))
+        scroll = tk.Scrollbar(win,command=log.yview)
+        scroll.pack(side="right",fill="y")
+        log.config(yscrollcommand=scroll.set)
+        log.pack(fill="both",expand=True,padx=p(14),pady=(0,p(14)))
+        for stamp,title,value,key,color in self.event_list():
+            log.tag_configure(color,foreground=color)
+            log.insert("end",local_time(stamp,True)+"    ",color)
+            log.insert("end",title+"   ·   "+value+"\n")
+        log.config(state="disabled")

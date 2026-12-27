@@ -62,8 +62,8 @@ _ADD, _MODIFY, _DELETE, _FOCUS, _VERSION = range(5)
 _CALLBACK = 0x8001  # WM_APP + 1
 _SELECT, _KEYSELECT, _CLICK = 0x400, 0x401, 0x405
 _LABELS = {
-    "ru": ("Открыть NetScope", "На проверку", "Выход"),
-    "en": ("Open NetScope", "Review", "Exit"),
+    "ru": ("Открыть NetScope", "События риска", "Выход"),
+    "en": ("Open NetScope", "Risk events", "Exit"),
 }
 
 

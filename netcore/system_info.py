@@ -64,6 +64,25 @@ class Startup:
     source: str
     command: str
     path: str
+    hidden: bool = False
+    task: bool = False
+    enabled: bool | None = None
+    trigger: tuple[int, ...] = ()
+    hidden_file: bool = False
+
+    @property
+    def concealed(self):
+        return self.hidden or self.hidden_file
+
+
+def hidden_file(path):
+    if not path:
+        return False
+    from .file_info import is_local_file
+    try:
+        return is_local_file(path) and bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
+    except (ValueError, OSError):
+        return False
 
 
 _drive_type = tcp._bind(tcp._kernel.GetDriveTypeW, wt.UINT, wt.LPCWSTR)
@@ -95,7 +114,8 @@ def _registry(hive, key, view, source):
             if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) or not command:
                 continue
             target = winreg.ExpandEnvironmentStrings(command) if kind == winreg.REG_EXPAND_SZ else command
-            yield Startup(name or "(без имени)", source, command, _command_path(target))
+            path = _command_path(target)
+            yield Startup(name or "(без имени)", source, command, path, hidden_file=hidden_file(path))
 
 
 def _folder(csidl: int) -> str:
@@ -123,9 +143,11 @@ def _folder_entries(csidl, source):
         for item in files:
             if item.name.casefold() == "desktop.ini" or item.is_dir(follow_symlinks=False):
                 continue
-            if item.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            attrs = item.stat(follow_symlinks=False).st_file_attributes
+            if attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 continue
-            yield Startup(item.name, source, item.path, item.path)
+            yield Startup(item.name, source, item.path, item.path,
+                          hidden_file=bool(attrs & stat.FILE_ATTRIBUTE_HIDDEN))
 
 
 def startup_entries() -> tuple[list[Startup], str]:
@@ -134,7 +156,7 @@ def startup_entries() -> tuple[list[Startup], str]:
     seen = set()
     skipped = False
     for hive, label in ((winreg.HKEY_CURRENT_USER, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, "HKLM")):
-        for subkey in ("Run", "RunOnce"):
+        for subkey in ("Run", "RunOnce", r"Policies\Explorer\Run"):
             key = rf"Software\Microsoft\Windows\CurrentVersion\{subkey}"
             for view, suffix in ((winreg.KEY_WOW64_64KEY, ""), (winreg.KEY_WOW64_32KEY, " (x86)")):
                 try:

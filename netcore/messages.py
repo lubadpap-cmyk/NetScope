@@ -78,6 +78,7 @@ _EN = {
     "Номер события": "Event record ID",
     "Домен по DNS (возможно)": "Possible domain (DNS)",
     "Родитель": "Parent process",
+    "Службы процесса": "Hosted services",
     "Владелец по предыдущему снимку": "Owner inferred from previous snapshot",
     "Windows 5156, исходящее": "Windows 5156, outbound",
     "Таблица TCP": "TCP table",
@@ -86,6 +87,24 @@ _EN = {
 }
 
 _FLAGS = {
+    "широкое исключение Defender": "broad Defender exclusion",
+    "новое исключение Defender": "new Defender exclusion",
+    "повреждённая подпись, изменение автозагрузки и внешнее соединение за 10 минут":
+        "broken signature, startup change and external connection within 10 minutes",
+    "установлено внешнее соединение": "external connection established",
+    "повторное соединение с тем же адресом и портом": "another connection to the same address and port",
+    "запуск процесса": "process started",
+    "системное имя вне штатной папки": "system name outside the expected folder",
+    "офисное приложение запустило интерпретатор": "an Office application started an interpreter",
+    "изменился SHA-256 файла": "file SHA-256 changed",
+    "совпадение с локальным списком SHA-256": "local SHA-256 blocklist match",
+    "активное обнаружение Defender по пути": "active Defender detection at this path",
+    "повторные TCP-соединения с равным интервалом": "regularly recurring TCP connections",
+    "новая или изменённая запись автозагрузки": "new or changed startup entry",
+    "отключена защита в реальном времени": "real-time protection is off",
+    "отключён профиль брандмауэра": "firewall profile disabled",
+    "всплеск исходящего трафика адаптера": "adapter upload spike",
+    "активная угроза Defender": "active Defender threat",
     "в имени есть символы смены направления текста": "the name contains text direction controls",
     "запуск из временной папки": "launched from a temporary folder",
     "запуск из папки загрузок": "launched from the Downloads folder",
